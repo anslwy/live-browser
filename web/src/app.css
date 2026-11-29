@@ -132,6 +132,19 @@ header .status {
   text-overflow: ellipsis;
 }
 .banner-head button { flex: none; }
+/* Handover banner sits under the live view: compact, text left / actions right. */
+.banner.handover {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 14px;
+}
+.handover-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 280px; }
+.handover-actions { flex: none; }
+/* Shrink the live view while the banner is shown so it stays above the fold. */
+.shotwrap.handover-on img.shot { max-height: calc(100vh - 380px); }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 input[type="text"],
 input[type="password"] {

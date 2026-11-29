@@ -1497,24 +1497,6 @@
     </div>
   {/if}
 
-  {#if status?.handover?.active}
-    <div class="banner constrain">
-      {#if status.handover.claimed}
-        <strong><Icon name="hand" /> You're in control</strong>
-      {:else}
-        <strong><Icon name="bell" /> Agent needs you — human takeover</strong>
-      {/if}
-      <p>{status.handover.message}</p>
-      <p class="muted mono">Steps: click / type directly below — no separate browser window needed — then:</p>
-      <div class="row">
-        <button on:click={handoverDone} disabled={busy === 'done'}>
-          {busy === 'done' ? 'Returning…' : 'Done — return to agent'}
-        </button>
-        <button class="ghost" on:click={refreshShot}>Refresh view</button>
-      </div>
-    </div>
-  {/if}
-
   <div class="card constrain">
     <div class="row browserbar">
       <button class="iconplain" on:click={() => nav('back')} title="Back"><Icon name="arrow-left" /></button>
@@ -1677,7 +1659,7 @@
       </div>
     {/if}
     <!-- Single persistent <img>: src swaps only after the new frame decodes. -->
-        <div class="shotwrap" class:dim={pageLoading}>
+        <div class="shotwrap" class:dim={pageLoading} class:handover-on={status?.handover?.active}>
           <img
             id="live-shot"
             bind:this={shotImg}
@@ -1729,6 +1711,27 @@
       {#if clipMsg}<span class="mono muted">{clipMsg}</span>{/if}
     </div>
   </div>
+
+  {#if status?.handover?.active}
+    <!-- Below the live view so the page itself stays put when a handover starts. -->
+    <div class="banner handover constrain" role="status">
+      <div class="handover-text">
+        {#if status.handover.claimed}
+          <strong><Icon name="hand" /> You're in control</strong>
+        {:else}
+          <strong><Icon name="bell" /> Agent needs you — human takeover</strong>
+        {/if}
+        <span>{status.handover.message}</span>
+        <span class="muted mono">Click / type in the view above, then return control.</span>
+      </div>
+      <div class="row handover-actions">
+        <button on:click={handoverDone} disabled={busy === 'done'}>
+          {busy === 'done' ? 'Returning…' : 'Done — return to agent'}
+        </button>
+        <button class="ghost" on:click={refreshShot}>Refresh view</button>
+      </div>
+    </div>
+  {/if}
 
   {#if pasteOpen}
     <div class="card constrain" role="dialog" aria-label="Paste into page">
