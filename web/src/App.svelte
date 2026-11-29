@@ -830,6 +830,9 @@
   let viewportRetry: ReturnType<typeof setTimeout> | undefined;
   let shotImg: HTMLImageElement | null = null;
   let imgBox = { w: 0, h: 0, nw: 0, nh: 0 };
+  // Measured height of the handover banner (below the view); the CSS shrinks
+  // the live view by this much so the banner stays above the fold.
+  let handoverH = 0;
 
   function measureShot() {
     if (!shotImg) return;
@@ -1659,7 +1662,8 @@
       </div>
     {/if}
     <!-- Single persistent <img>: src swaps only after the new frame decodes. -->
-        <div class="shotwrap" class:dim={pageLoading} class:handover-on={status?.handover?.active}>
+        <div class="shotwrap" class:dim={pageLoading} class:handover-on={status?.handover?.active}
+          style={status?.handover?.active ? `--handover-h:${handoverH}px` : undefined}>
           <img
             id="live-shot"
             bind:this={shotImg}
@@ -1714,15 +1718,15 @@
 
   {#if status?.handover?.active}
     <!-- Below the live view so the page itself stays put when a handover starts. -->
-    <div class="banner handover constrain" role="status">
-      <div class="handover-text">
+    <div class="banner handover constrain" bind:offsetHeight={handoverH}>
+      <div class="handover-text" role="status">
         {#if status.handover.claimed}
           <strong><Icon name="hand" /> You're in control</strong>
         {:else}
           <strong><Icon name="bell" /> Agent needs you — human takeover</strong>
         {/if}
-        <span>{status.handover.message}</span>
-        <span class="muted mono">Click / type in the view above, then return control.</span>
+        <span class="handover-msg">{status.handover.message}</span>
+        <span class="muted mono handover-hint">Click / type in the view above, then return control.</span>
       </div>
       <div class="row handover-actions">
         <button on:click={handoverDone} disabled={busy === 'done'}>

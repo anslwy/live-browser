@@ -178,10 +178,26 @@ button, input, select, textarea {
   gap: 8px 16px;
   padding: 10px 14px;
 }
-.handover-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 280px; }
-.handover-actions { flex: none; }
-/* Shrink the live view while the banner is shown so it stays above the fold. */
-.shotwrap.handover-on img.shot { max-height: calc(100vh - 390px); }
+.handover-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 280px; overflow-wrap: anywhere; }
+/* Cap long agent requests so the banner itself can't push past the fold. */
+.handover-msg { white-space: pre-line; max-height: 6.5em; overflow-y: auto; }
+.handover-actions { flex: 0 1 auto; }
+/* Shrink the live view by the banner's measured height (--handover-h, set in
+   App.svelte) plus its 12px gap so the banner stays above the fold; the
+   lower min-height keeps short viewports usable. */
+.shotwrap.handover-on img.shot {
+  max-height: calc(100vh - 290px - var(--handover-h, 120px) - 12px);
+  max-height: calc(100svh - 290px - var(--handover-h, 120px) - 12px);
+  min-height: 160px;
+}
+/* Phones: keep the banner compact so it fits under the view on short screens. */
+@media (max-width: 430px) {
+  .banner.handover { padding: 8px 10px; gap: 6px; font-size: 14px; }
+  .handover-hint { display: none; }
+  .handover-msg { max-height: 3.6em; }
+  .row.handover-actions { flex-wrap: nowrap; }
+  .handover-actions button { padding: 6px 10px; font-size: 14px; white-space: nowrap; }
+}
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 input[type="text"],
 input[type="password"] {
@@ -714,7 +730,10 @@ button.seg[aria-pressed="true"] {
   }
   .card { padding: 10px 11px; }
   img.shot { max-height: calc(100vh - 286px); max-height: calc(100svh - 286px); }
-  .shotwrap.handover-on img.shot { max-height: calc(100vh - 400px); max-height: calc(100svh - 400px); }
+  .shotwrap.handover-on img.shot {
+    max-height: calc(100vh - 286px - var(--handover-h, 120px) - 12px);
+    max-height: calc(100svh - 286px - var(--handover-h, 120px) - 12px);
+  }
 }
 
 /* User lock: agents blocked while the user drives by hand. */
