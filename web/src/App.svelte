@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
-  import { readViewportFrames } from './viewport-stream';
+  import { readViewportFrames, pullViewportFrames } from './viewport-stream';
+  import { InputQueue, type InputEvent } from './input-queue';
 
   type Handover = { active: boolean; message: string; claimed?: boolean; requested_at?: string };
   type Cursor = { x: number; y: number; kind: string; by?: string; at: number };
@@ -74,7 +75,36 @@
   let typeText = '';
   let typeErr = '';
   let keysOn = true;
-  let keyChain: Promise<void> = Promise.resolve();
+  // Low data: smaller, slower frames for slow links (per browser, opt-in).
+  let lowData = false;
+  try { lowData = localStorage.getItem('lb-low-data') === '1'; } catch {}
+  function setLowData(on: boolean) {
+    lowData = on;
+    try { on ? localStorage.setItem('lb-low-data', '1') : localStorage.removeItem('lb-low-data'); } catch {}
+    lastShotHash = null;
+  }
+  // Keys and wheel go out as ordered batches; clicks/drags are barriers.
+  const input = new InputQueue({
+    async batch(tab, events) {
+      const r = await apiFetch('/api/input-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tab, events })
+      });
+      // Older daemons answer without JSON (unknown route): nothing ran.
+      if (!(r.headers.get('content-type') ?? '').includes('application/json')) return 'unsupported';
+      return 'ok';
+    },
+    async single(tab, event) {
+      const { type, ...fields } = event;
+      await apiFetch(type === 'key' ? '/api/key' : '/api/wheel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...fields, tab })
+      });
+    },
+    sent(events) { afterInput(events); }
+  });
   let clipMsg = '';
   let clipBusy = '';
 
@@ -101,6 +131,7 @@
     if (passcode) params.set('passcode', passcode);
     if (viewId != null) params.set('tab', String(viewId));
     if (lastShotHash) params.set('have', lastShotHash);
+    if (lowData) params.set('low', 'true');
     const qs = params.toString();
     return qs ? `/api/screenshot?${qs}` : '/api/screenshot';
   }
@@ -190,11 +221,12 @@
   async function clickAtPoint(p: { x: number; y: number }) {
     busy = 'shotclick';
     try {
-      await apiFetch('/api/click-at', {
+      const tab = viewId ?? null;
+      await input.barrier(() => apiFetch('/api/click-at', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ x: p.x, y: p.y, by: 'human', tab: viewId ?? null })
-      });
+        body: JSON.stringify({ x: p.x, y: p.y, by: 'human', tab })
+      }));
     } catch {
       // The viewer may disconnect after it has already received the result frame.
     } finally {
@@ -281,11 +313,12 @@
       // content follows the finger). Mouse drags keep mouse-drag semantics.
       busy = 'shotscroll';
       try {
-        await apiFetch('/api/wheel', {
+        const tab = viewId ?? null;
+        await input.barrier(() => apiFetch('/api/wheel', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ x: start.x, y: start.y, dx: start.x - p.x, dy: start.y - p.y, tab: viewId ?? null })
-        });
+          body: JSON.stringify({ x: start.x, y: start.y, dx: start.x - p.x, dy: start.y - p.y, tab })
+        }));
       } finally {
         busy = '';
         requestShot();
@@ -296,11 +329,12 @@
     }
     busy = 'shotdrag';
     try {
-      await apiFetch('/api/drag', {
+      const tab = viewId ?? null;
+      await input.barrier(() => apiFetch('/api/drag', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ x1: start.x, y1: start.y, x2: p.x, y2: p.y, by: 'human', tab: viewId ?? null })
-      });
+        body: JSON.stringify({ x1: start.x, y1: start.y, x2: p.x, y2: p.y, by: 'human', tab })
+      }));
     } finally {
       busy = '';
       requestShot();
@@ -316,15 +350,20 @@
     if (!p) return;
     // deltaMode 1 = lines → px approximation
     const scale = e.deltaMode === 1 ? 16 : 1;
-    apiFetch('/api/wheel', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ x: p.x, y: p.y, dx: e.deltaX * scale, dy: e.deltaY * scale, tab: viewId ?? null })
-    }).catch(() => {});
-    // Throttled: wheel fires per tick and screenshots serialize on one CDP
-    // session, so an unthrottled frame per tick queues up behind scrolling.
+    // Queued: ticks arriving while a request is in flight merge into one.
+    input.push(viewId ?? null, { type: 'wheel', x: p.x, y: p.y, dx: e.deltaX * scale, dy: e.deltaY * scale });
+  }
+
+  function afterInput(events: InputEvent[]) {
+    if (events.some(e => e.type === 'key' && e.event === 'up')) requestShot();
+    if (events.some(e => e.type === 'key' && e.event === 'up' && (e.key === 'Enter' || e.key === 'Tab'))) {
+      fetchStatus();
+      loadSnapshot();
+    }
+    // Throttled: screenshots serialize on one CDP session, so a frame per
+    // wheel batch would queue up behind scrolling.
     const now = Date.now();
-    if (now - lastWheelShot > 500) {
+    if (events.some(e => e.type === 'wheel') && now - lastWheelShot > 500) {
       lastWheelShot = now;
       requestShot();
     }
@@ -333,11 +372,11 @@
   async function zoomPage(action: 'in' | 'out' | 'reset') {
     busy = 'zoom';
     try {
-      await apiFetch('/api/zoom', {
+      await input.barrier(() => apiFetch('/api/zoom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, tab: viewId ?? null })
-      });
+      }));
     } finally {
       busy = '';
       requestShot();
@@ -420,33 +459,18 @@
     if (e.ctrlKey || e.metaKey || e.altKey) return; // leave shortcuts to the browser
     if (e.key === 'Unidentified' || e.keyCode === 229) return; // IME / dead keys
     e.preventDefault();
-    const payload = {
+    // Queued in order; keys typed while a request is in flight go out
+    // together in the next batch.
+    input.push(viewId ?? null, {
+      type: 'key',
       event: up ? 'up' : 'down',
       key: e.key,
       code: e.code,
       key_code: e.keyCode || 0,
       text: !up && e.key.length === 1 ? e.key : '',
       repeat: e.repeat,
-      modifiers: (e.shiftKey ? 8 : 0),
-      tab: viewId ?? null
-    };
-    // Chain to preserve key order; fire-and-forget per keystroke.
-    // Every completed keystroke queues a fresh frame so typing feels live.
-    keyChain = keyChain
-      .then(() => apiFetch('/api/key', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }).then(() => {
-        if (up) {
-          requestShot();
-          if (e.key === 'Enter' || e.key === 'Tab') {
-            fetchStatus();
-            loadSnapshot();
-          }
-        }
-      }))
-      .catch(() => {});
+      modifiers: (e.shiftKey ? 8 : 0)
+    });
   }
 
   function onKeyDown(e: KeyboardEvent) { forwardKey(e, false); }
@@ -705,11 +729,11 @@
   async function closeTab(id: number) {
     busy = `closetab${id}`;
     try {
-      await apiFetch('/api/close', {
+      await input.barrier(() => apiFetch('/api/close', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tab: id })
-      });
+      }));
     } finally {
       busy = '';
       // refreshAll → fetchTabs recovers viewId if we just closed the viewed tab.
@@ -724,11 +748,11 @@
       // current URL now, so it can't double as the new-tab source.
       // New tabs become the daemon's active tab; since this is an explicit
       // human action, pin the view there too.
-      const r = await apiFetch('/api/open', {
+      const r = await input.barrier(() => apiFetch('/api/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: 'chrome://new-tab-page/', new_tab: true })
-      });
+      }));
       try {
         const j = await r.json();
         if (j.ok && typeof j.tab === 'number') {
@@ -761,11 +785,11 @@
   async function toggleLock() {
     lockBusy = true;
     try {
-      const r = await apiFetch('/api/lock', {
+      const r = await input.barrier(() => apiFetch('/api/lock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ locked: !locked }),
-      });
+      }));
       const j = await r.json();
       if (j.ok && status) status = { ...status, locked: j.locked };
       else if (!j.ok) error = j.error ?? 'lock failed';
@@ -890,20 +914,24 @@
     streamHealthy = false;
   }
 
-  function startViewportStream(tab: number | null, code: string) {
+  // Cleared when the daemon predates /api/viewport-frame.
+  let framePullSupported = true;
+
+  function startViewportStream(tab: number | null, code: string, low: boolean) {
     stopViewportStream();
     if (tab == null) return;
     lastShotHash = null;
     const connection = new AbortController();
     viewportConnection = connection;
-    const current = () => viewportConnection === connection && viewId === tab && passcode === code;
+    const current = () => viewportConnection === connection && viewId === tab && passcode === code && lowData === low;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     const resetWatchdog = () => {
       clearTimeout(watchdog);
-      watchdog = setTimeout(() => connection.abort(), 12000);
+      // A quiet frame pull answers within ~10s; the push stream beats every 5s.
+      watchdog = setTimeout(() => connection.abort(), 15000);
     };
     resetWatchdog();
-    let latest: Uint8Array<ArrayBuffer> | null = null;
+    let latest: Blob | null = null;
     let drawing = false;
     async function draw() {
       if (drawing) return;
@@ -912,7 +940,7 @@
         while (latest && current() && !connection.signal.aborted) {
           const frame = latest;
           latest = null;
-          await showFrame(new Blob([frame], { type: 'image/jpeg' }), () => {
+          await showFrame(frame, () => {
             if (!current() || connection.signal.aborted) return false;
             streamHealthy = true;
             lastShotHash = null;
@@ -927,12 +955,19 @@
     }
     void (async () => {
       try {
-        const res = await apiFetch(`/api/viewport-stream?tab=${tab}`, { signal: connection.signal });
-        if (!res.ok || !res.body || res.headers.get('content-type') !== 'application/x-lb-frames') return;
-        await readViewportFrames(res.body, frame => {
+        const onFrame = (frame: Blob) => {
           latest = frame;
           void draw();
-        }, resetWatchdog);
+        };
+        if (framePullSupported) {
+          const result = await pullViewportFrames(
+            (url, signal) => apiFetch(url, { signal }), tab, low, connection.signal, onFrame, resetWatchdog);
+          if (result === 'ended') return;
+          framePullSupported = false; // Older daemon: use the push stream.
+        }
+        const res = await apiFetch(`/api/viewport-stream?tab=${tab}`, { signal: connection.signal });
+        if (!res.ok || !res.body || res.headers.get('content-type') !== 'application/x-lb-frames') return;
+        await readViewportFrames(res.body, frame => onFrame(new Blob([frame], { type: 'image/jpeg' })), resetWatchdog);
       } catch {
         // A disconnected stream falls back to screenshots during reconnect.
       } finally {
@@ -941,13 +976,13 @@
           viewportConnection = null;
           streamHealthy = false;
           requestShot();
-          if (!needAuth) viewportRetry = setTimeout(() => startViewportStream(tab, code), 5000);
+          if (!needAuth) viewportRetry = setTimeout(() => startViewportStream(tab, code, low), 5000);
         }
       }
     })();
   }
 
-  $: if (mounted) startViewportStream(viewId, passcode);
+  $: if (mounted) startViewportStream(viewId, passcode, lowData);
 
   async function showFrame(blob: Blob, accept: () => boolean) {
     const objUrl = URL.createObjectURL(blob);
@@ -993,11 +1028,11 @@
   async function recoverBrowser() {
     recovering = true;
     try {
-      const r = await apiFetch('/api/recover', {
+      const r = await input.barrier(() => apiFetch('/api/recover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}'
-      });
+      }));
       const j = await r.json();
       if (j.ok) {
         browserDead = false;
@@ -1267,11 +1302,11 @@
     busy = 'open';
     // Navigate the VIEWED tab (Chrome behavior). `lb open` without --tab
     // still opens a new tab — that's the explicit CLI path.
-    await apiFetch('/api/open', {
+    await input.barrier(() => apiFetch('/api/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: submitted, tab: viewId ?? null })
-    });
+    }));
     pushHistory(submitted);
     busy = '';
     await refreshAll();
@@ -1296,11 +1331,11 @@
 
   async function nav(action: string) {
     busy = action;
-    await apiFetch('/api/nav', {
+    await input.barrier(() => apiFetch('/api/nav', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, tab: viewId ?? null })
-    });
+    }));
     busy = '';
     await refreshAll();
   }
@@ -1308,7 +1343,7 @@
   async function handoverDone() {
     busy = 'done';
     const qs = viewId != null ? `?tab=${viewId}` : '';
-    await apiFetch(`/api/handover/done${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    await input.barrier(() => apiFetch(`/api/handover/done${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }));
     busy = '';
     await refreshAll();
   }
@@ -1695,6 +1730,12 @@
           </span>
       <button class:ghost={!keysOn} on:click={() => (keysOn = !keysOn)} title={keysOn ? 'Keyboard capture is ON — your keystrokes go to the page. Click to turn off.' : 'Turn on keyboard capture to type into the page.'}>
         <Icon name="keyboard" /> {keysOn ? 'Keys: ON' : 'Keys: off'}
+      </button>
+      <button class:ghost={!lowData} on:click={() => setLowData(!lowData)} aria-pressed={lowData}
+        title={lowData
+          ? 'Low data is ON: smaller, slower frames for slow connections. The page itself is unchanged; other full-quality viewers of this tab keep the tab at full quality.'
+          : 'Low data: smaller, slower frames for slow connections (the page and its size are unchanged).'}>
+        {lowData ? 'Low data: ON' : 'Low data'}
       </button>
       <button
         class="lockbtn"
