@@ -1323,6 +1323,55 @@ async fn api_viewport_stream(State(s): State<AppState>, Query(q): Query<TabQuery
     ], body).into_response()
 }
 
+#[derive(Deserialize)]
+struct ViewportFrameQuery {
+    #[serde(default)]
+    tab: Option<u32>,
+    /// Last frame number the viewer has; answers with the next newer one.
+    #[serde(default)]
+    after: u64,
+    /// Low-data viewer: capture drops to the low profile while every viewer
+    /// of the tab is low.
+    #[serde(default)]
+    low: bool,
+}
+
+/// Viewer-paced frames: each response is one JPEG newer than `after`, or
+/// `204` after a quiet wait. The viewer only asks again once it got the
+/// previous frame, so frames never queue on a slow link. Every response
+/// carries `x-lb-frame-api` so clients can tell this route from an older
+/// daemon's 404 and fall back to `/api/viewport-stream`.
+async fn api_viewport_frame(State(s): State<AppState>, Query(q): Query<ViewportFrameQuery>) -> axum::response::Response {
+    const API: (header::HeaderName, &str) = (header::HeaderName::from_static("x-lb-frame-api"), "1");
+    let (tab_id, page) = match tab_page(&s, q.tab).await {
+        Ok(tab) => tab,
+        Err(e) => return (StatusCode::NOT_FOUND, [API], format!("{e:#}")).into_response(),
+    };
+    let pull = {
+        let mut tabs = s.tabs.lock().await;
+        let Some(tab) = tabs.map.get_mut(&tab_id).filter(|tab| tab.page.target_id() == page.target_id()) else {
+            return (StatusCode::NOT_FOUND, [API], "tab changed").into_response();
+        };
+        tab.view_stream.pull(page, s.stream_shutdown.clone(), q.after, q.low)
+    };
+    match pull.await {
+        crate::viewport_stream::Pull::Frame(frame) => {
+            let mut hm = axum::http::HeaderMap::new();
+            hm.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("image/jpeg"));
+            hm.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store, no-transform"));
+            hm.insert(API.0.clone(), header::HeaderValue::from_static("1"));
+            hm.insert(header::HeaderName::from_static("x-lb-frame-seq"), frame.seq.into());
+            hm.insert(
+                header::HeaderName::from_static("x-lb-frame-profile"),
+                header::HeaderValue::from_static(if frame.low { "low" } else { "full" }),
+            );
+            (hm, frame.jpeg()).into_response()
+        }
+        crate::viewport_stream::Pull::Unchanged => (StatusCode::NO_CONTENT, [API]).into_response(),
+        crate::viewport_stream::Pull::Gone => (StatusCode::GONE, [API], "capture ended").into_response(),
+    }
+}
+
 async fn api_status(
     State(s): State<AppState>,
     Query(q): Query<TabQuery>,
@@ -2027,6 +2076,23 @@ struct ScreenshotQuery {
     /// body instead of re-sending ~47kB of JPEG.
     #[serde(default)]
     have: Option<String>,
+    /// Low-data viewer: a smaller re-encoded JPEG. It never replaces the
+    /// recorded screenshot size that image-space clicks rely on.
+    #[serde(default)]
+    low: bool,
+}
+
+/// Fit within 960x720 and re-encode at quality 40 (low-data fallback).
+fn low_data_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
+    let img = if img.width() > 960 || img.height() > 720 {
+        img.resize(960, 720, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 40).encode_image(&img.to_rgb8()).ok()?;
+    Some(out)
 }
 
 async fn api_screenshot(
@@ -2054,6 +2120,10 @@ async fn api_screenshot(
     let shot = tokio::time::timeout(Duration::from_secs(10), page.screenshot(params)).await;
     match shot {
         Ok(Ok(bytes)) => {
+            let bytes = match q.low {
+                true => tokio::task::spawn_blocking(move || low_data_jpeg(&bytes).unwrap_or(bytes)).await.unwrap_or_default(),
+                false => bytes,
+            };
             let img = match crate::screenshot::validate_with_dimensions(&bytes) {
                 Ok(img) => img,
                 Err(e) => return (
@@ -2065,7 +2135,9 @@ async fn api_screenshot(
             let vp = {
                 let mut tabs = s.tabs.lock().await;
                 if let Some(ts) = tabs.map.get_mut(&tab_id) {
-                    ts.last_screenshot_dims = Some((img.width, img.height));
+                    if !q.low {
+                        ts.last_screenshot_dims = Some((img.width, img.height));
+                    }
                     ts.viewport.clone()
                 } else {
                     ViewportState::default()
@@ -3415,14 +3487,110 @@ async fn select_via_keyboard(page: &Page, sel: &str, want: &str) -> Json<serde_j
 
 /// Forward one raw keyboard event to the page (powers UI keyboard-capture mode).
 async fn api_key(State(s): State<AppState>, Json(b): Json<KeyReq>) -> Json<serde_json::Value> {
+    let (cmd, is_down) = match key_params(&b) {
+        Ok(x) => x,
+        Err(e) => return err(e),
+    };
+    let (tab_id, page) = tab!(&s, b.tab);
+    // Keystrokes are intentionally not logged: at ~2 events per key they'd
+    // drown the action log. Failures still surface via the API response.
+    // Still touch the tab (down only — up would double-pulse every keystroke).
+    if is_down {
+        s.mark_action(tab_id, "key").await;
+    }
+    match page.execute(cmd).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })),
+        Err(e) => err(format!("key event failed: {e:#}")),
+    }
+}
+
+/// Upper bound for one `/api/input-batch` request.
+const MAX_INPUT_BATCH: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum InputEvent {
+    Key(Box<KeyReq>),
+    Wheel(WheelReq),
+}
+
+#[derive(Deserialize)]
+struct InputBatchReq {
+    /// Tab id (default: active tab). Per-event `tab` fields are ignored.
+    #[serde(default)]
+    tab: Option<u32>,
+    events: Vec<InputEvent>,
+}
+
+/// Ordered human input in one round trip (UI keyboard capture and wheel).
+/// Every event is validated before any runs; events then run strictly in
+/// order and stop at the first failure. `done` says how many ran, so the
+/// caller never needs to resend (and never duplicates) an event.
+async fn api_input_batch(State(s): State<AppState>, Json(b): Json<InputBatchReq>) -> Json<serde_json::Value> {
+    use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventParams;
+    enum Cmd<'a> {
+        Key(Box<DispatchKeyEventParams>, bool),
+        Wheel(&'a WheelReq),
+    }
+    if b.events.is_empty() || b.events.len() > MAX_INPUT_BATCH {
+        return err(format!("events must hold 1..={MAX_INPUT_BATCH} items"));
+    }
+    let mut cmds = Vec::with_capacity(b.events.len());
+    for (i, event) in b.events.iter().enumerate() {
+        let cmd = match event {
+            InputEvent::Key(k) => key_params(k).map(|(cmd, down)| Cmd::Key(Box::new(cmd), down)),
+            InputEvent::Wheel(w) => validate_wheel(w).map(|_| Cmd::Wheel(w)),
+        };
+        match cmd {
+            Ok(cmd) => cmds.push(cmd),
+            Err(e) => return Json(serde_json::json!({ "ok": false, "done": 0, "error": format!("event {i}: {e}") })),
+        }
+    }
+    let (tab_id, page) = tab!(&s, b.tab);
+    if cmds.iter().any(|c| matches!(c, Cmd::Key(_, true))) {
+        s.mark_action(tab_id, "key").await;
+    }
+    if cmds.iter().any(|c| matches!(c, Cmd::Wheel(_))) {
+        s.mark_action(tab_id, "wheel").await;
+    }
+    let total = cmds.len();
+    for (done, cmd) in cmds.into_iter().enumerate() {
+        let result = match cmd {
+            Cmd::Key(cmd, _) => match tokio::time::timeout(CDP_TIMEOUT, page.execute(*cmd)).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(format!("key event failed: {e:#}")),
+                Err(_) => Err("key event timed out".to_string()),
+            },
+            Cmd::Wheel(w) => match tokio::time::timeout(CDP_TIMEOUT, dispatch_wheel(&page, w)).await {
+                Ok(r) => r,
+                Err(_) => Err("wheel timed out".to_string()),
+            },
+        };
+        if let Err(e) = result {
+            return Json(serde_json::json!({ "ok": false, "done": done, "error": e }));
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "done": total }))
+}
+
+/// Build the CDP key event for one UI keystroke; also reports key-down.
+fn key_params(
+    b: &KeyReq,
+) -> Result<(chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventParams, bool), String> {
     use chromiumoxide::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType};
     let is_up = b.event.eq_ignore_ascii_case("up");
     let is_down = b.event.eq_ignore_ascii_case("down") || b.event.eq_ignore_ascii_case("press");
     if !is_up && !is_down {
-        return err("event must be \"down\" or \"up\"".into());
+        return Err("event must be \"down\" or \"up\"".into());
     }
     if b.key.is_empty() && b.text.is_empty() {
-        return err("key or text required".into());
+        return Err("key or text required".into());
+    }
+    if b.key.len() > 64 || b.code.len() > 64 || b.text.len() > 64 {
+        return Err("key fields too long".into());
+    }
+    if !(0..=15).contains(&b.modifiers) {
+        return Err("invalid modifiers".into());
     }
     // Mirror what a real browser sends: printable chars as keyDown+text (which
     // inserts the char), everything else as rawKeyDown; keyUp needs no text.
@@ -3451,17 +3619,7 @@ async fn api_key(State(s): State<AppState>, Json(b): Json<KeyReq>) -> Json<serde
     if is_down && b.text.chars().count() == 1 {
         cmd = cmd.text(b.text.clone()).unmodified_text(b.text.clone());
     }
-    let (tab_id, page) = tab!(&s, b.tab);
-    // Keystrokes are intentionally not logged: at ~2 events per key they'd
-    // drown the action log. Failures still surface via the API response.
-    // Still touch the tab (down only — up would double-pulse every keystroke).
-    if is_down {
-        s.mark_action(tab_id, "key").await;
-    }
-    match page.execute(cmd.build().unwrap()).await {
-        Ok(_) => Json(serde_json::json!({ "ok": true })),
-        Err(e) => err(format!("key event failed: {e:#}")),
-    }
+    cmd.build().map(|cmd| (cmd, is_down)).map_err(|e| format!("invalid key event: {e}"))
 }
 
 #[derive(Deserialize)]
@@ -4049,28 +4207,43 @@ struct WheelReq {
 /// Trackpad-style wheel event at viewport coordinates: scrolls whatever is
 /// under the cursor (inner containers included), unlike /api/scroll which
 /// always scrolls the whole page.
-async fn api_wheel(State(s): State<AppState>, Json(b): Json<WheelReq>) -> Json<serde_json::Value> {
-    use chromiumoxide::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType};
+/// Largest accepted wheel delta per axis (CSS px).
+const MAX_WHEEL_DELTA: f64 = 10_000.0;
+
+fn validate_wheel(b: &WheelReq) -> Result<(), String> {
     if ![b.x, b.y, b.dx, b.dy].iter().all(|v| v.is_finite()) || b.x < 0.0 || b.y < 0.0 {
-        return err("invalid wheel params".into());
+        return Err("invalid wheel params".into());
+    }
+    // The UI caps merged ticks at 2000px per axis; reject anything absurd.
+    if b.dx.abs() > MAX_WHEEL_DELTA || b.dy.abs() > MAX_WHEEL_DELTA {
+        return Err(format!("wheel delta beyond {MAX_WHEEL_DELTA}px"));
+    }
+    Ok(())
+}
+
+async fn dispatch_wheel(page: &Page, b: &WheelReq) -> Result<(), String> {
+    use chromiumoxide::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType};
+    if let Err(e) = page.move_mouse(chromiumoxide::layout::Point::new(b.x, b.y)).await {
+        return Err(format!("mouse move failed: {e:#}"));
+    }
+    let params = DispatchMouseEventParams::builder()
+        .r#type(DispatchMouseEventType::MouseWheel)
+        .x(b.x)
+        .y(b.y)
+        .delta_x(b.dx)
+        .delta_y(b.dy)
+        .build()
+        .unwrap();
+    page.execute(params).await.map(|_| ()).map_err(|e| format!("wheel failed: {e:#}"))
+}
+
+async fn api_wheel(State(s): State<AppState>, Json(b): Json<WheelReq>) -> Json<serde_json::Value> {
+    if let Err(e) = validate_wheel(&b) {
+        return err(e);
     }
     let (tab_id, page) = tab!(&s, b.tab);
     s.mark_action(tab_id, "wheel").await;
-    let run = async {
-        if let Err(e) = page.move_mouse(chromiumoxide::layout::Point::new(b.x, b.y)).await {
-            return Err(format!("mouse move failed: {e:#}"));
-        }
-        let params = DispatchMouseEventParams::builder()
-            .r#type(DispatchMouseEventType::MouseWheel)
-            .x(b.x)
-            .y(b.y)
-            .delta_x(b.dx)
-            .delta_y(b.dy)
-            .build()
-            .unwrap();
-        page.execute(params).await.map(|_| ()).map_err(|e| format!("wheel failed: {e:#}"))
-    };
-    match tokio::time::timeout(CDP_TIMEOUT, run).await {
+    match tokio::time::timeout(CDP_TIMEOUT, dispatch_wheel(&page, &b)).await {
         Ok(Ok(_)) => {
             tokio::time::sleep(Duration::from_millis(60)).await;
             ok("wheeled")
@@ -5520,6 +5693,7 @@ pub async fn run_daemon(args: DaemonArgs, passcode: Option<String>) -> Result<()
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/screenshot", get(api_screenshot))
         .route("/api/viewport-stream", get(api_viewport_stream))
+        .route("/api/viewport-frame", get(api_viewport_frame))
         .route("/api/click", post(api_click))
         .route("/api/click-at", post(api_click_at))
         .route("/api/scroll", post(api_scroll))
@@ -5530,6 +5704,7 @@ pub async fn run_daemon(args: DaemonArgs, passcode: Option<String>) -> Result<()
         .route("/api/insert", post(api_insert))
         .route("/api/type-raw", post(api_type_raw))
         .route("/api/wheel", post(api_wheel))
+        .route("/api/input-batch", post(api_input_batch))
         .route("/api/drag", post(api_drag))
         .route("/api/zoom", post(api_zoom))
         .route("/api/resize", post(api_resize))
@@ -6138,5 +6313,54 @@ mod user_lock_tests {
         assert!(resolve_click_coords(0.5, -0.01, CoordSpace::Normalized, &desktop, None).is_err());
         assert!(resolve_click_coords(f64::NAN, 10.0, CoordSpace::Css, &desktop, None).is_err());
         assert!(resolve_click_coords(f64::INFINITY, 10.0, CoordSpace::Image, &desktop, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod input_batch_tests {
+    use super::*;
+
+    fn batch(json: serde_json::Value) -> Result<InputBatchReq, serde_json::Error> {
+        serde_json::from_value(json)
+    }
+
+    #[test]
+    fn parses_ordered_key_and_wheel_events() {
+        let b = batch(serde_json::json!({ "tab": 3, "events": [
+            { "type": "key", "event": "down", "key": "A", "code": "KeyA", "key_code": 65, "text": "A", "repeat": true, "modifiers": 8 },
+            { "type": "wheel", "x": 1.0, "y": 2.0, "dy": 120.0 },
+            { "type": "key", "event": "up", "key": "A", "code": "KeyA", "modifiers": 8 },
+        ]}))
+        .unwrap();
+        assert_eq!(b.tab, Some(3));
+        assert!(matches!(&b.events[0], InputEvent::Key(k) if k.repeat && k.modifiers == 8 && k.event == "down"));
+        assert!(matches!(&b.events[1], InputEvent::Wheel(w) if w.dy == 120.0 && w.dx == 0.0));
+        assert!(matches!(&b.events[2], InputEvent::Key(k) if k.event == "up"));
+        let (_, down) = key_params(match &b.events[0] { InputEvent::Key(k) => k, _ => unreachable!() }).unwrap();
+        assert!(down);
+    }
+
+    #[test]
+    fn rejects_unknown_types_and_bad_fields() {
+        assert!(batch(serde_json::json!({ "events": [{ "type": "click", "x": 1, "y": 1 }] })).is_err());
+        assert!(batch(serde_json::json!({ "events": [{ "type": "wheel", "x": "a", "y": 1 }] })).is_err());
+        assert!(batch(serde_json::json!({ "events": "nope" })).is_err());
+        let key = |v: serde_json::Value| -> KeyReq { serde_json::from_value(v).unwrap() };
+        assert!(key_params(&key(serde_json::json!({ "event": "press-ish", "key": "a" }))).is_err());
+        assert!(key_params(&key(serde_json::json!({ "event": "down" }))).is_err());
+        assert!(key_params(&key(serde_json::json!({ "event": "down", "key": "a", "modifiers": 99 }))).is_err());
+        assert!(key_params(&key(serde_json::json!({ "event": "down", "key": "a".repeat(65) }))).is_err());
+        let wheel = |v: serde_json::Value| -> WheelReq { serde_json::from_value(v).unwrap() };
+        assert!(validate_wheel(&wheel(serde_json::json!({ "x": -1.0, "y": 0.0 }))).is_err());
+        assert!(validate_wheel(&wheel(serde_json::json!({ "x": 1.0, "y": 1.0, "dy": 5.0 }))).is_ok());
+        assert!(validate_wheel(&wheel(serde_json::json!({ "x": 1.0, "y": 1.0, "dy": 10_001.0 }))).is_err());
+    }
+
+    #[test]
+    fn input_batch_is_lock_gated_for_agents_only() {
+        use axum::http::Method;
+        assert!(lock_blocks(&Method::POST, "/api/input-batch", false, true));
+        assert!(!lock_blocks(&Method::POST, "/api/input-batch", true, true));
+        assert!(!lock_blocks(&Method::GET, "/api/viewport-frame", false, true));
     }
 }
