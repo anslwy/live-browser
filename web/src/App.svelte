@@ -454,11 +454,29 @@
     return true;
   }
 
+  // Ctrl/Cmd chords the host browser keeps (close/new tab or window, quit,
+  // reload, address bar, tab switching); every other chord reaches the page.
+  const HOST_CHORDS = new Set(['w', 't', 'n', 'q', 'r', 'l', 'tab', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+
   function forwardKey(e: KeyboardEvent, up: boolean) {
     if (!keyTargetOk()) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return; // leave shortcuts to the browser
     if (e.key === 'Unidentified' || e.keyCode === 229) return; // IME / dead keys
+    const altGr = e.getModifierState?.('AltGraph') ?? false;
+    const chord = (e.ctrlKey || e.metaKey) && !altGr;
+    if (chord && HOST_CHORDS.has(e.key.toLowerCase())) return; // tab/window keys stay with the host browser
+    if (chord && !up && !e.altKey && !e.shiftKey) {
+      // copy/paste go through the clipboard bridge so they use YOUR clipboard
+      const k = e.key.toLowerCase();
+      if (k === 'c' || k === 'v') {
+        e.preventDefault();
+        void (k === 'c' ? doCopy() : doPaste());
+        return;
+      }
+    }
     e.preventDefault();
+    const modifiers = altGr
+      ? (e.shiftKey ? 8 : 0)
+      : (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
     // Queued in order; keys typed while a request is in flight go out
     // together in the next batch.
     input.push(viewId ?? null, {
@@ -467,9 +485,9 @@
       key: e.key,
       code: e.code,
       key_code: e.keyCode || 0,
-      text: !up && e.key.length === 1 ? e.key : '',
+      text: !up && !chord && e.key.length === 1 ? e.key : '',
       repeat: e.repeat,
-      modifiers: (e.shiftKey ? 8 : 0)
+      modifiers
     });
   }
 
