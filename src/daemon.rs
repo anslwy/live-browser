@@ -3594,9 +3594,19 @@ fn key_params(
     }
     // Mirror what a real browser sends: printable chars as keyDown+text (which
     // inserts the char), everything else as rawKeyDown; keyUp needs no text.
+    // Enter inserts "\r" like a real keyboard: without text Chromium sends a
+    // bare rawKeyDown and forms never submit. Ctrl/Meta chords never insert.
+    let shortcut = b.modifiers & (2 | 4) != 0;
+    let text = if shortcut {
+        String::new()
+    } else if b.key == "Enter" && is_down {
+        "\r".to_string()
+    } else {
+        b.text.clone()
+    };
     let ty = if is_up {
         DispatchKeyEventType::KeyUp
-    } else if b.text.chars().count() == 1 {
+    } else if text.chars().count() == 1 {
         DispatchKeyEventType::KeyDown
     } else {
         DispatchKeyEventType::RawKeyDown
@@ -3605,6 +3615,13 @@ fn key_params(
         .r#type(ty)
         .modifiers(b.modifiers)
         .auto_repeat(b.repeat);
+    // CDP key events don't run the platform's editing key bindings (macOS
+    // never does), so name the common editing chords explicitly.
+    if is_down && shortcut {
+        if let Some(c) = editing_command(&b.key, b.modifiers & 8 != 0) {
+            cmd = cmd.commands([c]);
+        }
+    }
     if !b.key.is_empty() {
         cmd = cmd.key(b.key.clone());
     }
@@ -3616,10 +3633,23 @@ fn key_params(
             .windows_virtual_key_code(b.key_code)
             .native_virtual_key_code(b.key_code);
     }
-    if is_down && b.text.chars().count() == 1 {
-        cmd = cmd.text(b.text.clone()).unmodified_text(b.text.clone());
+    if is_down && text.chars().count() == 1 {
+        cmd = cmd.text(text.clone()).unmodified_text(text);
     }
     cmd.build().map(|cmd| (cmd, is_down)).map_err(|e| format!("invalid key event: {e}"))
+}
+
+/// Blink editing command for a Ctrl/Cmd chord (`a` → selectAll, …).
+fn editing_command(key: &str, shift: bool) -> Option<&'static str> {
+    Some(match (key.to_ascii_lowercase().as_str(), shift) {
+        ("a", false) => "selectAll",
+        ("c", false) => "copy",
+        ("x", false) => "cut",
+        ("v", false) => "paste",
+        ("z", false) => "undo",
+        ("z", true) | ("y", false) => "redo",
+        _ => return None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -6354,6 +6384,26 @@ mod input_batch_tests {
         assert!(validate_wheel(&wheel(serde_json::json!({ "x": -1.0, "y": 0.0 }))).is_err());
         assert!(validate_wheel(&wheel(serde_json::json!({ "x": 1.0, "y": 1.0, "dy": 5.0 }))).is_ok());
         assert!(validate_wheel(&wheel(serde_json::json!({ "x": 1.0, "y": 1.0, "dy": 10_001.0 }))).is_err());
+    }
+
+    #[test]
+    fn enter_inserts_return_and_chords_name_editing_commands() {
+        use chromiumoxide::cdp::browser_protocol::input::DispatchKeyEventType;
+        let key = |v: serde_json::Value| -> KeyReq { serde_json::from_value(v).unwrap() };
+        let (enter, _) = key_params(&key(serde_json::json!({ "event": "down", "key": "Enter", "code": "Enter", "key_code": 13 }))).unwrap();
+        assert_eq!(enter.text.as_deref(), Some("\r"));
+        assert_eq!(enter.r#type, DispatchKeyEventType::KeyDown);
+        let (up, _) = key_params(&key(serde_json::json!({ "event": "up", "key": "Enter" }))).unwrap();
+        assert!(up.text.is_none());
+        let (sel, _) = key_params(&key(serde_json::json!({ "event": "down", "key": "a", "text": "a", "modifiers": 4 }))).unwrap();
+        assert!(sel.text.is_none());
+        assert_eq!(sel.r#type, DispatchKeyEventType::RawKeyDown);
+        assert_eq!(sel.commands, Some(vec!["selectAll".to_string()]));
+        let (redo, _) = key_params(&key(serde_json::json!({ "event": "down", "key": "Z", "modifiers": 2 | 8 }))).unwrap();
+        assert_eq!(redo.commands, Some(vec!["redo".to_string()]));
+        let (other, _) = key_params(&key(serde_json::json!({ "event": "down", "key": "k", "modifiers": 2 }))).unwrap();
+        assert!(other.commands.is_none());
+        assert_eq!(other.modifiers, Some(2));
     }
 
     #[test]
