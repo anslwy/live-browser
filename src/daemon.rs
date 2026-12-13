@@ -1607,8 +1607,32 @@ async fn api_session_close(State(s): State<AppState>, body: Option<Json<SessionC
         let ids: Vec<u32> = t.map.iter().filter(|(_, ts)| ts.owner.as_deref() == Some(session.as_str())).map(|(id, _)| *id).collect();
         (ids, 0)
     } else {
+        // Blank tabs (new_tab never navigated) hold no login worth keeping:
+        // close them instead of parking empty tabs in the shared bucket
+        // for the whole idle window.
+        let owned: Vec<(u32, Page)> = {
+            let t = s.tabs.lock().await;
+            t.map
+                .iter()
+                .filter(|(_, ts)| ts.owner.as_deref() == Some(session.as_str()) && !ts.handover.active)
+                .map(|(id, ts)| (*id, ts.page.clone()))
+                .collect()
+        };
+        let mut blank = Vec::new();
+        for (id, page) in owned {
+            if let Ok(url) = tokio::time::timeout(TAB_PROBE_TIMEOUT, page_url(&page)).await {
+                if is_blank_url(&url) {
+                    blank.push(id);
+                }
+            }
+        }
         let mut t = s.tabs.lock().await;
-        (Vec::new(), release_session_tabs(&mut t, &session))
+        for id in &blank {
+            if let Some(ts) = t.map.get_mut(id) {
+                ts.owner = None;
+            }
+        }
+        (blank, release_session_tabs(&mut t, &session))
     };
     let n = closing.len();
     for id in closing {
@@ -1625,6 +1649,29 @@ async fn api_session_close(State(s): State<AppState>, body: Option<Json<SessionC
     }
     s.push_log("session/close", &format!("[{session}] closed {n} tab(s), kept {kept} as shared"));
     Json(serde_json::json!({ "ok": true, "session": session, "closed": n, "kept": kept }))
+}
+
+/// A tab that never left the start page (nothing to preserve on disconnect).
+fn is_blank_url(url: &str) -> bool {
+    let u = url.trim().trim_end_matches('/');
+    u.is_empty()
+        || u == "about:blank"
+        || u == DEFAULT_START_URL.trim_end_matches('/')
+        || u == "chrome://newtab"
+}
+
+#[cfg(test)]
+mod blank_url_tests {
+    use super::is_blank_url;
+    #[test]
+    fn blank_urls() {
+        for u in ["", "about:blank", "chrome://new-tab-page/", "chrome://new-tab-page", "chrome://newtab/"] {
+            assert!(is_blank_url(u), "{u}");
+        }
+        for u in ["https://example.com/", "chrome://settings/", "about:blank#x"] {
+            assert!(!is_blank_url(u), "{u}");
+        }
+    }
 }
 
 /// Hand every tab `session` owns to the shared bucket, restarting their
